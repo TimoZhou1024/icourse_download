@@ -28,8 +28,8 @@ A Tampermonkey userscript for collecting, exporting, and downloading accessible 
    - [Tampermonkey](https://www.tampermonkey.net/)
    - [Violentmonkey](https://violentmonkey.github.io/)
 2. Install the userscript using either source:
-   - GitHub Raw: `https://raw.githubusercontent.com/TimoZhou1024/icourse_download/main/icourse-batch-downloader.user.js`
-   - Greasy Fork: `https://greasyfork.org/zh-CN/scripts/583017-icourse-batch-video-downloader/`
+   - [Install from GitHub](https://raw.githubusercontent.com/TimoZhou1024/icourse_download/master/icourse-batch-downloader.user.js)
+   - [Install from Greasy Fork](https://greasyfork.org/zh-CN/scripts/583017-icourse-batch-video-downloader/)
 3. Open `https://icourse.fudan.edu.cn/` and log in normally.
 4. Use the `iCourse 视频` button in the bottom-right corner of the page.
 

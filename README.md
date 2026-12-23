@@ -28,8 +28,8 @@ iCourse 课程回放视频链接收集、导出和下载辅助脚本。脚本运
    - [Tampermonkey](https://www.tampermonkey.net/)
    - [Violentmonkey](https://violentmonkey.github.io/)
 2. 使用以下任一方式安装脚本：
-   - GitHub Raw: `https://raw.githubusercontent.com/TimoZhou1024/icourse_download/main/icourse-batch-downloader.user.js`
-   - Greasy Fork: `https://greasyfork.org/zh-CN/scripts/583017-icourse-batch-video-downloader/`
+   - [从 GitHub 安装](https://raw.githubusercontent.com/TimoZhou1024/icourse_download/master/icourse-batch-downloader.user.js)
+   - [从 Greasy Fork 安装](https://greasyfork.org/zh-CN/scripts/583017-icourse-batch-video-downloader/)
 3. 打开 `https://icourse.fudan.edu.cn/` 并正常登录。
 4. 页面右下角出现 `iCourse 视频` 按钮后即可使用。
 

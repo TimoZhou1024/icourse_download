@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         iCourse Batch Video Downloader
 // @namespace    https://icourse.fudan.edu.cn/
-// @version      0.1.1
+// @version      0.1.2
 // @description  Collect and download/export signed video links for Fudan iCourse course playback videos.
 // @author       Codex
 // @license      MIT
@@ -22,6 +22,8 @@
 
 (function () {
   "use strict";
+
+  if (document.getElementById("icbd-launcher")) return;
 
   const TENANT_CODE = new URL(location.href).searchParams.get("tenant_code") || "222";
   const COURSE_PAGE_SIZE = 50;
@@ -53,6 +55,8 @@
     subInfos: new Map(),
     selections: new Set(),
     courseSelectionJobs: new Map(),
+    pendingSelections: new Set(),
+    batchStatus: "",
     expandedCourses: new Set(),
     expandedSubs: new Set(),
     logs: [],
@@ -229,17 +233,7 @@
     if (action === "toggle-course" && courseId) toggleCourse(courseId);
     if (action === "load-course" && courseId) loadCourseDetail(courseId).catch(reportError);
     if (action === "toggle-sub" && subKey) toggleSub(subKey);
-    if (action === "collect-selected") collectSelectedSignedUrls(false).catch(reportError);
-    if (action === "refresh-signed") collectSelectedSignedUrls(true).catch(reportError);
-    if (action === "download-selected") downloadSelected().catch(reportError);
-    if (action === "send-aria2") sendSelectedToAria2().catch(reportError);
-    if (action === "export-json") exportSelected("json");
-    if (action === "export-csv") exportSelected("csv");
-    if (action === "export-txt") exportSelected("txt");
-    if (action === "export-ps1") exportSelected("ps1");
-    if (action === "export-parallel-ps1") exportSelected("parallel-ps1");
-    if (action === "export-aria2") exportSelected("aria2");
-    if (action === "export-idm-ps1") exportSelected("idm-ps1");
+    if (target.matches(".icbd-side button")) runSelectionAction(action).catch(reportError);
   }
 
   function handleChange(event) {
@@ -247,7 +241,11 @@
     if (target.matches('[data-role="stream-policy"]')) {
       state.settings.streamPolicy = target.value;
       GM_setValue(STORAGE_KEYS.settings, JSON.stringify(state.settings));
-      applyStreamPolicyToLoadedStreams(true);
+      for (const info of state.subInfos.values()) {
+        if (!info.streams.some((stream) => state.selections.has(stream.id))) continue;
+        selectInfoStreams(info, false);
+        selectInfoStreams(info, true);
+      }
       render();
       return;
     }
@@ -279,11 +277,11 @@
       return;
     }
     if (target.matches('[data-action="select-course"]')) {
-      selectCourse(target.dataset.courseId, target.checked).catch(reportError);
+      trackSelection(selectCourse(target.dataset.courseId, target.checked));
       return;
     }
     if (target.matches('[data-action="select-sub"]')) {
-      selectSub(target.dataset.subKey, target.checked).catch(reportError);
+      trackSelection(selectSub(target.dataset.subKey, target.checked));
       return;
     }
     if (target.matches("[data-stream-key]")) {
@@ -303,7 +301,7 @@
   }
 
   async function loadCourses(force = false) {
-    if (state.busy) return;
+    if (state.busy || state.pendingSelections.size) return;
     if (state.courses.length && !force) {
       render();
       return;
@@ -370,7 +368,7 @@
     }
   }
 
-  async function loadCourseDetail(courseId) {
+  async function loadCourseDetail(courseId, signal) {
     if (state.courseDetails.has(courseId)) {
       render();
       return state.courseDetails.get(courseId);
@@ -379,10 +377,10 @@
     const student = encodeURIComponent(state.user?.username || course?.raw?.Username || "");
     log(`正在读取课程目录：${course?.title || courseId}`);
     const url = `/courseapi/v3/multi-search/get-course-detail?course_id=${encodeURIComponent(courseId)}${student ? `&student=${student}` : ""}`;
-    const data = await fetchJson(url);
+    const data = await fetchJson(url, { signal });
+    signal?.throwIfAborted();
     const detail = normalizeCourseDetail(course, data?.data || {});
     state.courseDetails.set(courseId, detail);
-    applyStreamPolicyToLoadedStreams();
     render();
     return detail;
   }
@@ -441,16 +439,23 @@
     };
   }
 
-  async function loadSubInfo(sub) {
+  async function loadSubInfo(sub, signal) {
     const key = getSubKey(sub);
     if (state.subInfos.has(key)) return state.subInfos.get(key);
     log(`正在解析视频流：${sub.courseTitle} / ${sub.title}`);
-    const data = await fetchJson(`/courseapi/v3/portal-home-setting/get-sub-info?course_id=${encodeURIComponent(sub.courseId)}&sub_id=${encodeURIComponent(sub.id)}`);
-    const info = normalizeSubInfo(sub, data?.data || {});
-    state.subInfos.set(key, info);
-    applyStreamPolicyToSub(info);
-    render();
-    return info;
+    sub.parseError = "";
+    try {
+      const data = await fetchJson(`/courseapi/v3/portal-home-setting/get-sub-info?course_id=${encodeURIComponent(sub.courseId)}&sub_id=${encodeURIComponent(sub.id)}`, { signal });
+      signal?.throwIfAborted();
+      if (state.subInfos.has(key)) return state.subInfos.get(key);
+      const info = normalizeSubInfo(sub, data?.data || {});
+      if (!info.streams.length) throw new Error("未返回可用视频流");
+      state.subInfos.set(key, info);
+      return info;
+    } catch (error) {
+      if (!signal?.aborted) sub.parseError = error.message || String(error);
+      throw error;
+    }
   }
 
   function normalizeSubInfo(sub, raw) {
@@ -566,24 +571,6 @@
     return index === 0 ? "视频流" : `视频流 ${index + 1}`;
   }
 
-  function applyStreamPolicyToLoadedStreams(force = false) {
-    for (const info of state.subInfos.values()) {
-      applyStreamPolicyToSub(info, force);
-    }
-  }
-
-  function applyStreamPolicyToSub(info, force = false) {
-    if (force) {
-      info.streams.forEach((stream) => state.selections.delete(stream.id));
-    }
-    const selectedStreams = info.streams.filter((stream) => state.selections.has(stream.id));
-    if (selectedStreams.length) return;
-    const streams = state.settings.streamPolicy === STREAM_POLICY_ALL
-      ? info.streams
-      : info.streams.filter((stream) => stream.isMain || stream === info.streams[0]).slice(0, 1);
-    streams.forEach((stream) => state.selections.add(stream.id));
-  }
-
   function toggleCourse(courseId) {
     if (state.expandedCourses.has(courseId)) state.expandedCourses.delete(courseId);
     else {
@@ -598,15 +585,16 @@
     else {
       state.expandedSubs.add(subKey);
       const sub = findSubByKey(subKey);
-      if (sub) loadSubInfo(sub).catch(reportError);
+      if (sub?.available && !state.subInfos.has(subKey)) trackSelection(selectSub(subKey, true));
     }
     render();
   }
 
   async function selectCourse(courseId, checked) {
     const existingJob = state.courseSelectionJobs.get(courseId);
-    if (existingJob && !existingJob.cancelled) {
-      existingJob.cancelled = true;
+    if (existingJob) {
+      state.courseSelectionJobs.delete(courseId);
+      existingJob.controller.abort();
       deselectLoadedCourseStreams(courseId);
       log("已取消课程批量解析，并清除已选中的该课程视频流");
       render();
@@ -619,24 +607,33 @@
       return;
     }
 
-    const job = { courseId, cancelled: false, startedAt: Date.now() };
+    const job = { controller: new AbortController(), completed: 0, total: 0 };
+    const { signal } = job.controller;
     state.courseSelectionJobs.set(courseId, job);
     render();
     try {
-      const detail = await loadCourseDetail(courseId);
-      if (!isActiveCourseSelectionJob(courseId, job)) return;
-
+      const detail = await loadCourseDetail(courseId, signal);
       const selectableSubs = detail.subs.filter((sub) => sub.available);
+      job.total = selectableSubs.length;
+      let failed = 0;
+      render();
       for (const sub of selectableSubs) {
-        if (!isActiveCourseSelectionJob(courseId, job)) break;
-        const info = await loadSubInfo(sub);
-        if (!isActiveCourseSelectionJob(courseId, job)) {
-          deselectInfoStreams(info);
-          break;
+        if (signal.aborted) return;
+        try {
+          const info = await loadSubInfo(sub, signal);
+          if (signal.aborted) return;
+          selectInfoStreams(info, true);
+        } catch (error) {
+          if (signal.aborted) return;
+          failed += 1;
+          log(`解析失败，已跳过 ${sub.title}（${error.message || error}）`, "warn");
         }
-        selectInfoStreams(info, true);
+        job.completed += 1;
         render();
       }
+      log(`${detail.title} 解析完成，成功 ${job.total - failed}/${job.total} 节${failed ? "，可重新勾选课程重试失败小节" : ""}`, failed ? "warn" : "info");
+    } catch (error) {
+      if (!signal.aborted) throw error;
     } finally {
       if (state.courseSelectionJobs.get(courseId) === job) {
         state.courseSelectionJobs.delete(courseId);
@@ -645,25 +642,12 @@
     }
   }
 
-  async function selectSub(subKey, checked, shouldRender = true) {
+  async function selectSub(subKey, checked) {
     const sub = findSubByKey(subKey);
-    if (!sub || !sub.available) {
-      if (shouldRender) render();
-      return;
-    }
+    if (!sub?.available) return;
     const info = await loadSubInfo(sub);
-    for (const stream of info.streams) {
-      if (checked) {
-        if (state.settings.streamPolicy === STREAM_POLICY_ALL || stream.isMain) state.selections.add(stream.id);
-      } else {
-        state.selections.delete(stream.id);
-      }
-    }
-    if (shouldRender) render();
-  }
-
-  function isActiveCourseSelectionJob(courseId, job) {
-    return state.courseSelectionJobs.get(courseId) === job && !job.cancelled;
+    selectInfoStreams(info, checked);
+    render();
   }
 
   function selectInfoStreams(info, checked) {
@@ -676,49 +660,74 @@
     }
   }
 
-  function deselectInfoStreams(info) {
-    selectInfoStreams(info, false);
-  }
-
   function deselectLoadedCourseStreams(courseId) {
     for (const info of state.subInfos.values()) {
-      if (info.sub.courseId === courseId) deselectInfoStreams(info);
+      if (info.sub.courseId === courseId) selectInfoStreams(info, false);
     }
   }
 
-  async function collectSelectedSignedUrls(force) {
-    const tasks = getSelectedStreams();
-    if (!tasks.length) {
-      log("没有选择视频流");
-      return;
-    }
+  function trackSelection(promise) {
+    const pending = promise.catch(reportError).finally(() => {
+      state.pendingSelections.delete(pending);
+      renderStats();
+    });
+    state.pendingSelections.add(pending);
+    renderStats();
+  }
+
+  async function runSelectionAction(action) {
+    if (state.busy) return;
     state.busy = true;
-    render();
     try {
-      for (const task of tasks) {
-        if (!force && task.stream.signedUrl && Date.now() - task.stream.signedAt < SIGNED_URL_TTL_HINT_MS) {
-          continue;
-        }
-        try {
-          task.stream.status = "capturing";
-          task.stream.error = "";
-          renderStats();
-          const signedUrl = await captureSignedUrl(task);
-          task.stream.signedUrl = signedUrl;
-          task.stream.signedAt = Date.now();
-          task.stream.status = "signed";
-          log(`已捕获 signed URL：${task.sub.title} / ${task.stream.label}`);
-        } catch (error) {
-          task.stream.status = error.code === "NEED_CONFIRM" ? "need-confirm" : "failed";
-          task.stream.error = error.message || String(error);
-          log(`捕获失败：${task.sub.title} / ${task.stream.label} - ${task.stream.error}`, "warn");
-        }
+      // Course selection discovers streams incrementally. Take one snapshot only after it settles.
+      if (state.pendingSelections.size) {
+        state.batchStatus = "正在等待视频流解析完成";
         render();
+        while (state.pendingSelections.size) await Promise.all(state.pendingSelections);
       }
+      const tasks = getSelectedStreams();
+      if (!tasks.length) {
+        log("没有选择视频流");
+        return;
+      }
+      if (action.startsWith("export-")) {
+        exportSelected(action.slice(7), tasks);
+        return;
+      }
+      await collectSelectedSignedUrls(tasks, action === "refresh-signed");
+      if (action === "download-selected") await downloadSelected(tasks);
+      if (action === "send-aria2") await sendSelectedToAria2(tasks);
     } finally {
+      state.batchStatus = "";
       state.busy = false;
       render();
     }
+  }
+
+  async function collectSelectedSignedUrls(tasks, force) {
+    let failed = 0;
+    for (const [index, task] of tasks.entries()) {
+      const { stream } = task;
+      if (!force && stream.signedUrl && Date.now() - stream.signedAt < SIGNED_URL_TTL_HINT_MS) continue;
+      state.batchStatus = `收集链接中 ${index + 1}/${tasks.length}`;
+      stream.status = "capturing";
+      stream.error = "";
+      stream.signedUrl = "";
+      stream.signedAt = 0;
+      render();
+      try {
+        stream.signedUrl = await captureSignedUrl(task);
+        stream.signedAt = Date.now();
+        stream.status = "signed";
+        log(`已捕获 signed URL：${task.sub.title} / ${stream.label}`);
+      } catch (error) {
+        failed += 1;
+        stream.status = error.code === "NEED_CONFIRM" ? "need-confirm" : "failed";
+        stream.error = error.message || String(error);
+        log(`捕获失败：${task.sub.title} / ${stream.label} - ${stream.error}`, "warn");
+      }
+    }
+    log(`链接收集完成，成功 ${tasks.length - failed}/${tasks.length} 条`, failed ? "warn" : "info");
   }
 
   async function captureSignedUrl(task) {
@@ -858,14 +867,10 @@
     return "";
   }
 
-  async function downloadSelected() {
-    const tasks = getSelectedStreams();
-    if (!tasks.length) {
-      log("没有选择视频流");
-      return;
-    }
-    await collectSelectedSignedUrls(false);
-    for (const task of getSelectedStreams()) {
+  async function downloadSelected(tasks) {
+    state.batchStatus = "浏览器下载中";
+    render();
+    for (const task of tasks) {
       const url = task.stream.signedUrl;
       if (!url) continue;
       if (/\.m3u8(\?|$)/i.test(url)) {
@@ -899,14 +904,10 @@
     });
   }
 
-  async function sendSelectedToAria2() {
-    const tasks = getSelectedStreams();
-    if (!tasks.length) {
-      log("没有选择视频流");
-      return;
-    }
-    await collectSelectedSignedUrls(false);
-    const rows = getSelectedStreams().map(taskToExportRow);
+  async function sendSelectedToAria2(tasks) {
+    state.batchStatus = "发送到 Motrix/aria2 中";
+    render();
+    const rows = tasks.map(taskToExportRow);
     const endpoint = state.settings.aria2RpcUrl || "http://127.0.0.1:16800/jsonrpc";
     let added = 0;
     let skipped = 0;
@@ -981,12 +982,7 @@
     return options;
   }
 
-  function exportSelected(format) {
-    const tasks = getSelectedStreams();
-    if (!tasks.length) {
-      log("没有选择视频流");
-      return;
-    }
+  function exportSelected(format, tasks) {
     const rows = tasks.map(taskToExportRow);
     let content = "";
     let filename = `icourse-export-${formatTimestamp(new Date())}.${format}`;
@@ -1288,10 +1284,12 @@
     const expanded = state.expandedCourses.has(course.id);
     const detail = state.courseDetails.get(course.id);
     const courseJob = state.courseSelectionJobs.get(course.id);
-    const selecting = Boolean(courseJob && !courseJob.cancelled);
+    const selecting = Boolean(courseJob);
+    const progress = courseJob?.total ? `解析中 ${courseJob.completed}/${courseJob.total}` : "解析中";
     const courseSelection = getCourseSelectionState(course.id);
     const checkbox = el("input", {
       type: "checkbox",
+      disabled: state.busy && !selecting,
       title: selecting ? "正在解析该课程，再次点击可取消" : "",
       "data-action": "select-course",
       "data-course-id": course.id
@@ -1318,7 +1316,7 @@
           el("strong", {}, [course.title || course.id]),
           el("span", { className: "icbd-muted" }, [`${course.teacher || "未知教师"} ${course.structureName || ""}`])
         ]),
-        el("span", { className: `icbd-badge ${selecting ? "icbd-warn" : ""}` }, [selecting ? "解析中" : course.progress ? `进度 ${Math.round(Number(course.progress.subjectProgress || 0) * 100)}%` : ""])
+        el("span", { className: `icbd-badge ${selecting ? "icbd-warn" : ""}` }, [selecting ? progress : course.progress ? `进度 ${Math.round(Number(course.progress.subjectProgress || 0) * 100)}%` : ""])
       ]),
       ...children
     ]);
@@ -1328,10 +1326,12 @@
     const subKey = getSubKey(sub);
     const expanded = state.expandedSubs.has(subKey);
     const info = state.subInfos.get(subKey);
-    const statusText = getSubStatusText(sub);
+    const failed = !info && sub.parseError;
+    const loadingCourse = state.courseSelectionJobs.has(sub.courseId);
+    const statusText = failed ? "解析失败" : getSubStatusText(sub);
     const checkbox = el("input", {
       type: "checkbox",
-      disabled: !sub.available,
+      disabled: !sub.available || state.busy || (loadingCourse && !info),
       "data-action": "select-sub",
       "data-sub-key": subKey
     });
@@ -1342,7 +1342,7 @@
     const children = [];
     if (expanded) {
       if (!info && sub.available) {
-        children.push(el("div", { className: "icbd-streams" }, [el("span", { className: "icbd-muted" }, ["正在读取视频流..."])]));
+        children.push(el("div", { className: "icbd-streams" }, [el("span", { className: "icbd-muted" }, [failed || "正在读取视频流..."])]));
       } else if (info) {
         children.push(el("div", { className: "icbd-streams" }, info.streams.map(renderStream)));
       } else {
@@ -1352,13 +1352,13 @@
 
     return el("div", { className: "icbd-sub" }, [
       el("div", { className: "icbd-row icbd-sub-row" }, [
-        el("button", { type: "button", className: "icbd-caret", "data-action": "toggle-sub", "data-sub-key": subKey }, [expanded ? "v" : ">"]),
+        el("button", { type: "button", className: "icbd-caret", disabled: (state.busy || loadingCourse) && !info && !expanded, "data-action": "toggle-sub", "data-sub-key": subKey }, [expanded ? "v" : ">"]),
         checkbox,
         el("div", { className: "icbd-title" }, [
           el("span", {}, [`${sub.index + 1}. ${sub.title}`]),
           el("span", { className: "icbd-muted" }, [sub.lecturerName || ""])
         ]),
-        el("span", { className: `icbd-badge ${sub.available ? "icbd-ok" : "icbd-warn"}` }, [statusText])
+        el("span", { className: `icbd-badge ${sub.available && !failed ? "icbd-ok" : "icbd-warn"}` }, [statusText])
       ]),
       ...children
     ]);
@@ -1366,7 +1366,7 @@
 
   function renderStream(stream) {
     const checked = state.selections.has(stream.id);
-    const checkbox = el("input", { type: "checkbox", "data-stream-key": stream.id });
+    const checkbox = el("input", { type: "checkbox", disabled: state.busy, "data-stream-key": stream.id });
     checkbox.checked = checked;
     return el("label", { className: "icbd-row icbd-stream-row" }, [
       checkbox,
@@ -1380,7 +1380,11 @@
     if (!ui) return;
     const tasks = getSelectedStreams();
     const signed = tasks.filter((task) => task.stream.signedUrl).length;
-    ui.stats.textContent = `已选择 ${tasks.length} 条视频流，已捕获 ${signed} 条 signed URL`;
+    const status = state.batchStatus || (state.pendingSelections.size ? "正在解析视频流" : "");
+    ui.stats.textContent = `已选择 ${tasks.length} 条视频流，已捕获 ${signed} 条 signed URL${status ? " · " + status : ""}`;
+    ui.streamPolicy.disabled = state.busy;
+    ui.root.querySelector('[data-action="refresh"]').disabled = state.busy || state.pendingSelections.size > 0;
+    for (const button of ui.root.querySelectorAll(".icbd-side button")) button.disabled = state.busy;
   }
 
   function renderLog() {
@@ -1485,13 +1489,13 @@
   function reportError(error) {
     console.error("[iCourse Batch Downloader]", error);
     log(error?.message || String(error), "warn");
-    state.busy = false;
     render();
   }
 
   async function fetchJson(url, options = {}) {
     const response = await fetch(new URL(url, location.origin).href, {
       credentials: "include",
+      signal: options.signal,
       headers: Object.assign({
         Accept: "application/json, text/plain, */*"
       }, options.headers || {}),
@@ -1695,6 +1699,7 @@
       .icbd-toolbar { display: flex; gap: 8px; align-items: center; padding: 12px 20px; border-bottom: 1px solid #e5e7eb; }
       .icbd-toolbar button, .icbd-card button, .icbd-actions button { border: 1px solid #cbd5e1; background: #fff; border-radius: 6px; padding: 8px 10px; cursor: pointer; }
       .icbd-card button { width: 100%; margin-top: 8px; text-align: left; }
+      #icbd-root button:disabled { opacity: .55; cursor: not-allowed; }
       .icbd-toolbar button:hover, .icbd-card button:hover, .icbd-actions button:hover { background: #f8fafc; }
       .icbd-search { flex: 1; min-width: 220px; border: 1px solid #cbd5e1; border-radius: 6px; padding: 8px 10px; }
       .icbd-select { border: 1px solid #cbd5e1; border-radius: 6px; padding: 8px 10px; background: #fff; }
